@@ -10,6 +10,16 @@ import numpy as np
 import time
 from collections import Counter
 from functools import lru_cache
+
+# Issue #3: independent ownership planner; supports direct and package execution.
+if __package__:
+    from .resolve_cross_pass_collections import (
+        resolve_cross_pass_collections, record_metadata,
+    )
+else:
+    from resolve_cross_pass_collections import (
+        resolve_cross_pass_collections, record_metadata,
+    )
 from shapely.prepared import prep
 import geopandas as gpd
 from shapely.geometry import Polygon, MultiPolygon
@@ -374,6 +384,13 @@ def _get_parser():
     parser.add_argument("--database-version", default=None, help="Database release label")
     parser.add_argument("--tracks", nargs="+", type=int, choices=range(1, 174), help="Process selected tracks only (development)")
     parser.add_argument("--verbose", action="store_true", help="Enable original debug messages")
+    parser.add_argument("--cross-pass-policy", choices=("deduplicate", "report"),
+                        default="deduplicate",
+                        help="Resolve identical northern-turnaround collections or only report ownership")
+    parser.add_argument("--cross-pass-coverage-tolerance-pp", type=float, default=0.1,
+                        help="Coverage difference treated as a tie, in percentage points")
+    parser.add_argument("--cross-pass-geometry-tolerance-pp", type=float, default=0.001,
+                        help="Maximum stored footprint symmetric difference, in percentage points")
     return parser
 
 def get_label_landcover_esa_10():
@@ -1329,8 +1346,12 @@ def run(args):
     mgrs_polygon_sqlite_file = args.mgrs_db
     mgrs_collection_db_path = output_prefix if output_prefix.endswith('.sqlite') else f'{output_prefix}.sqlite'
 
-    if os.path.isfile(mgrs_collection_db_path):
-        os.remove(mgrs_collection_db_path)
+    # Keep the validated previous database intact while evaluating issue #3.
+    if os.path.exists(mgrs_collection_db_path):
+        raise FileExistsError(
+            f"Output already exists: {mgrs_collection_db_path}. "
+            "Choose a new output database filename."
+        )
 
     land_ocean_flag = False
     if land_ocean_shapefile is not None:
@@ -1905,9 +1926,34 @@ def run(args):
 
         print(f"[Track {track_number:03d}] Completed | collections={mgrs_set_number - 1} | elapsed={time.perf_counter()-track_start:.1f}s", flush=True)
 
-    # Commit the changes and close the cursor
-    mgrs_db_conn.commit()
-    mgrs_db_cursor.close()
+    # Issue #3: both nominal pass loops have now completed. Resolve only
+    # records with identical full track/frame and logical tile memberships.
+    # The kept ID, input frame list, tiles, CRS and extent are not rewritten.
+    ownership_report = os.path.splitext(mgrs_collection_db_path)[0] + "_issue3_ownership.csv"
+    try:
+        ownership_summary = resolve_cross_pass_collections(
+            mgrs_db_conn,
+            tfdb_geopack,
+            mgrs_polygon_sqlite_file,
+            ownership_report,
+            apply=args.cross_pass_policy == "deduplicate",
+            coverage_tolerance_pp=args.cross_pass_coverage_tolerance_pp,
+            geometry_tolerance_pp=args.cross_pass_geometry_tolerance_pp,
+        )
+        record_metadata(
+            mgrs_db_conn, ownership_summary, tfdb_geopack,
+            mgrs_polygon_sqlite_file, args.cross_pass_coverage_tolerance_pp,
+            args.cross_pass_geometry_tolerance_pp,
+        )
+        mgrs_db_conn.commit()
+    except Exception:
+        # A report containing REVIEW rows is retained. The partially created
+        # SQLite file is not a completed database and must not be delivered.
+        mgrs_db_conn.rollback()
+        raise
+    finally:
+        mgrs_db_cursor.close()
+        mgrs_db_conn.close()
 
 def main():
 
